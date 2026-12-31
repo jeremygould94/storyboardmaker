@@ -28,6 +28,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+from datetime import datetime
 
 from PIL import Image, ImageOps
 from reportlab.lib import colors
@@ -198,7 +199,7 @@ def load_csv_data(csv_path: Path) -> dict[tuple[int, str], dict[str, str]]:
 
             data[key] = {
                 "description": (row.get(description_col) or "").strip() if description_col else "",
-                "dialogue": (row.get(dialogue_col) or "").strip() if dialogue_col else "",
+                "dialogue": (row.get(dialogue_col) or "") if dialogue_col else "",
             }
 
     return data
@@ -339,6 +340,72 @@ def draw_image_fit(
         )
 
 
+def make_paragraph(text, font_size=7.0, color=colors.HexColor("#252525")):
+    """Create a ReportLab paragraph while preserving line breaks."""
+
+    style = ParagraphStyle(
+        name="storyboard_text",
+        fontName="Helvetica",
+        fontSize=font_size,
+        leading=font_size * 1.22,
+        textColor=color,
+        alignment=TA_LEFT,
+        spaceAfter=0,
+        spaceBefore=0,
+    )
+
+    return Paragraph(safe_text(text), style)
+
+
+def measure_panel_height(metadata, inner_width, minimum_height):
+    """Calculate the full panel height, including all text and padding."""
+
+    description = metadata.get("description", "")
+    dialogue = metadata.get("dialogue", "")
+
+    description_height = 0
+    dialogue_height = 0
+
+    # Measure description.
+    if description:
+        paragraph = make_paragraph(description, 7.0)
+        _, description_height = paragraph.wrap(inner_width, 10000)
+
+    # Measure dialogue using the same width as draw_panel().
+    if dialogue:
+        paragraph = make_paragraph(
+            dialogue,
+            7.0,
+            colors.HexColor("#202830")
+        )
+        _, dialogue_height = paragraph.wrap(
+            inner_width - 2 * mm,
+            10000
+        )
+
+    # Space required below the image.
+    text_space = 2 * mm  # Divider spacing
+
+    if description:
+        text_space += (
+            5.7 * mm
+            + description_height
+        )
+
+    if dialogue:
+        text_space += (
+            2.5 * mm       # Gap above dialogue box
+            + 10.5 * mm     # Dialogue label and box padding
+            + dialogue_height
+        )
+
+    # Space from panel top to bottom of image area.
+    fixed_height = 56 * mm
+
+    required_height = fixed_height + text_space
+
+    return max(minimum_height, required_height)
+
 def draw_panel(
     pdf: canvas.Canvas,
     frame: Frame,
@@ -348,18 +415,21 @@ def draw_panel(
     width: float,
     height: float,
 ) -> None:
-    """Draw one storyboard panel."""
+    """Draw one storyboard panel, allowing its text area to grow."""
+
     pad = 3.0 * mm
     inner_x = x + pad
     inner_width = width - 2 * pad
 
-    # Panel border and subtle frame-number strip.
-    pdf.setStrokeColor(colors.HexColor("#AEB6BF"))
+    # Panel border.
+    pdf.setStrokeColor(colors.HexColor("#555555"))
     pdf.setLineWidth(0.55)
     pdf.roundRect(x, y, width, height, 2 * mm, stroke=1, fill=0)
 
+    # Header strip.
     header_h = 7.0 * mm
-    pdf.setFillColor(colors.HexColor("#EEF1F4"))
+
+    pdf.setFillColor(colors.HexColor("#EEEEEE"))
     pdf.roundRect(
         x + 0.25 * mm,
         y + height - header_h - 0.25 * mm,
@@ -369,15 +439,22 @@ def draw_panel(
         stroke=0,
         fill=1,
     )
+
     frame_label = f"{frame.number}{frame.suffix}"
+
     pdf.setFillColor(colors.HexColor("#17212B"))
     pdf.setFont("Helvetica-Bold", 8.5)
-    pdf.drawString(inner_x, y + height - 5.0 * mm, frame_label)
+    pdf.drawString(
+        inner_x,
+        y + height - 5.0 * mm,
+        frame_label
+    )
 
-    # Reserve a fixed image region. The image is fitted, never cropped.
+    # Fixed-size image area, fitted without cropping.
     image_top = y + height - header_h - 2.0 * mm
     image_bottom = y + height - header_h - 49.0 * mm
     image_box_h = max(20 * mm, image_top - image_bottom)
+
     try:
         draw_image_fit(
             pdf,
@@ -397,72 +474,100 @@ def draw_panel(
         )
         print(f"Warning: {exc}")
 
-    # Divider below the image.
+    # Divider below image.
     text_top = image_bottom - 2.0 * mm
-    pdf.setStrokeColor(colors.HexColor("#D7DCE1"))
+
+    pdf.setStrokeColor(colors.HexColor("#F8F8F8"))
     pdf.setLineWidth(0.4)
-    pdf.line(inner_x, text_top, inner_x + inner_width, text_top)
+    pdf.line(
+        inner_x,
+        text_top,
+        inner_x + inner_width,
+        text_top
+    )
 
     description = metadata.get("description", "")
     dialogue = metadata.get("dialogue", "")
 
-    label_size = 6.1
     label_color = colors.HexColor("#59636E")
-    content_bottom = y + 2.5 * mm
-    available_text_h = max(10 * mm, text_top - content_bottom)
-
-    # Allocate space between description and dialogue, giving dialogue a
-    # little more room when it is present.
-    if description and dialogue:
-        desc_area = available_text_h * 0.55
-        dialogue_area = available_text_h - desc_area
-    elif description:
-        desc_area = available_text_h
-        dialogue_area = 0
-    else:
-        desc_area = 0
-        dialogue_area = available_text_h
-
     cursor = text_top - 2.2 * mm
 
+    # Description.
     if description:
         pdf.setFillColor(label_color)
-        pdf.setFont("Helvetica-Bold", label_size)
+        pdf.setFont("Helvetica-Bold", 6.1)
         pdf.drawString(inner_x, cursor, "DESCRIPTION")
-        cursor -= 1.5 * mm
-        desc_height = max(0, desc_area - 4.0 * mm)
-        used = draw_fitted_paragraph(
-            pdf, description, inner_x, cursor, inner_width, desc_height,
-            font_size=7.0,
-        )
-        cursor -= desc_area
 
+        cursor -= 1.5 * mm
+
+        paragraph = make_paragraph(description, 7.0)
+        _, paragraph_height = paragraph.wrap(inner_width, 10000)
+
+        paragraph.drawOn(
+            pdf,
+            inner_x,
+            cursor - paragraph_height
+        )
+
+        cursor -= paragraph_height + 2 * mm
+
+    # Dialogue, with a background that grows to fit all the text.
+    # Dialogue, with label and text inside a growing grey box.
     if dialogue:
-        # A light background makes dialogue easy to distinguish.
-        dialogue_top = cursor - 0.5 * mm
-        dialogue_box_h = max(0, dialogue_area - 1.0 * mm)
-        pdf.setFillColor(colors.HexColor("#F5F7F9"))
+
+        # Add extra separation after the description.
+        cursor -= 2.5 * mm
+
+        paragraph = make_paragraph(
+            dialogue,
+            7.0,
+            colors.HexColor("#202830")
+        )
+
+        _, paragraph_height = paragraph.wrap(inner_width - 2 * mm, 10000)
+
+        # Calculate the complete dialogue box height.
+        label_height = 3.0 * mm
+        top_padding = 2.0 * mm
+        bottom_padding = 2.0 * mm
+
+        box_height = (
+            top_padding
+            + label_height
+            + 1.5 * mm
+            + paragraph_height
+            + bottom_padding
+        )
+
+        box_top = cursor
+        box_bottom = box_top - box_height
+
+        # Draw grey background first.
+        pdf.setFillColor(colors.HexColor("#F8F8F8"))
         pdf.roundRect(
             inner_x - 1.0 * mm,
-            max(content_bottom, dialogue_top - dialogue_box_h),
+            box_bottom,
             inner_width + 2.0 * mm,
-            dialogue_box_h,
+            box_height,
             1.2 * mm,
             stroke=0,
             fill=1,
         )
+
+        # Dialogue heading inside the grey box.
         pdf.setFillColor(label_color)
-        pdf.setFont("Helvetica-Bold", label_size)
-        pdf.drawString(inner_x, dialogue_top - 2.0 * mm, "DIALOGUE")
-        draw_fitted_paragraph(
-            pdf,
-            dialogue,
+        pdf.setFont("Helvetica-Bold", 6.1)
+        pdf.drawString(
             inner_x,
-            dialogue_top - 3.0 * mm,
-            inner_width,
-            max(0, dialogue_box_h - 4.5 * mm),
-            font_size=7.0,
-            color=colors.HexColor("#202830"),
+            box_top - top_padding - 2.0 * mm,
+            "DIALOGUE"
+        )
+
+        # Dialogue text beneath the heading.
+        paragraph.drawOn(
+            pdf,
+            inner_x + 1.0 * mm,
+            box_bottom + bottom_padding
         )
 
 
@@ -472,36 +577,115 @@ def generate_pdf(
     output_path: Path,
     project_title: str = "Storyboard",
 ) -> None:
-    """Create an A4 portrait PDF with six panels per page."""
+    """Create an A4 portrait PDF with dynamically sized storyboard rows."""
+
     if not frames:
         raise ValueError("No valid storyboard images were found.")
 
     page_width, page_height = A4
+
     margin_x = 10 * mm
     margin_top = 17 * mm
     margin_bottom = 12 * mm
+
     gutter_x = 5 * mm
     gutter_y = 4 * mm
 
     columns = 2
-    rows = 3
-    panel_width = (page_width - 2 * margin_x - gutter_x) / columns
-    panel_height = (
-        page_height - margin_top - margin_bottom - 2 * gutter_y
-    ) / rows
 
+    panel_width = (
+        page_width - 2 * margin_x - gutter_x
+    ) / columns
+
+    usable_height = page_height - margin_top - margin_bottom
+
+    # This is the normal height for each of three rows.
+    minimum_panel_height = (
+        usable_height - 2 * gutter_y
+    ) / 3
+
+    inner_width = panel_width - 6 * mm
+
+    # Pair frames into rows and calculate the height each row needs.
+    rows = []
+
+    for index in range(0, len(frames), 2):
+        row_frames = frames[index:index + 2]
+
+        row_metadata = [
+            csv_data.get(
+                frame.sort_key,
+                {"description": "", "dialogue": ""}
+            )
+            for frame in row_frames
+        ]
+
+        row_height = max(
+            measure_panel_height(
+                metadata,
+                inner_width,
+                minimum_panel_height
+            )
+            for metadata in row_metadata
+        )
+
+        if row_height > usable_height:
+            raise ValueError(
+                f"Storyboard row beginning with frame "
+                f"{row_frames[0].number}{row_frames[0].suffix} "
+                "is too tall to fit on one page. "
+                "Consider shortening its text."
+            )
+
+        rows.append((row_frames, row_metadata, row_height))
+
+    # Divide rows across pages without splitting a row.
+    pages = []
+    current_page = []
+    remaining_height = usable_height
+
+    for row in rows:
+        row_height = row[2]
+
+        required_height = row_height
+
+        if current_page:
+            required_height += gutter_y
+
+        if required_height > remaining_height:
+            pages.append(current_page)
+            current_page = []
+            remaining_height = usable_height
+
+        if current_page:
+            remaining_height -= gutter_y
+
+        current_page.append(row)
+        remaining_height -= row_height
+
+    if current_page:
+        pages.append(current_page)
+
+    # Create PDF.
     output_path.parent.mkdir(parents=True, exist_ok=True)
+
     pdf = canvas.Canvas(str(output_path), pagesize=A4)
+
     pdf.setTitle(f"{project_title} - Storyboard")
     pdf.setAuthor("Storyboard PDF Generator")
 
-    total_pages = (len(frames) + 5) // 6
+    total_pages = len(pages)
 
-    for page_index in range(total_pages):
-        # Header
+    for page_index, page_rows in enumerate(pages):
+
+        # Page header.
         pdf.setFillColor(colors.HexColor("#17212B"))
         pdf.setFont("Helvetica-Bold", 13)
-        pdf.drawString(margin_x, page_height - 10 * mm, project_title)
+        pdf.drawString(
+            margin_x,
+            page_height - 10 * mm,
+            f"{project_title} - Storyboard"
+        )
 
         pdf.setStrokeColor(colors.HexColor("#17212B"))
         pdf.setLineWidth(0.8)
@@ -512,36 +696,50 @@ def generate_pdf(
             page_height - 13 * mm,
         )
 
-        page_frames = frames[page_index * 6:(page_index + 1) * 6]
+        # Start at the top of the storyboard area.
+        current_top = page_height - margin_top
 
-        for local_index, frame in enumerate(page_frames):
-            row = local_index // columns
-            col = local_index % columns
+        for row_frames, row_metadata, row_height in page_rows:
 
-            x = margin_x + col * (panel_width + gutter_x)
-            y = (
-                page_height - margin_top
-                - (row + 1) * panel_height
-                - row * gutter_y
-            )
+            row_y = current_top - row_height
 
-            metadata = csv_data.get(
-                frame.sort_key,
-                {"description": "", "dialogue": ""},
-            )
-            draw_panel(pdf, frame, metadata, x, y, panel_width, panel_height)
+            # Draw the two panels in this row.
+            for col, (frame, metadata) in enumerate(
+                zip(row_frames, row_metadata)
+            ):
+                x = margin_x + col * (panel_width + gutter_x)
 
-        # Footer
-        pdf.setFillColor(colors.HexColor("#68737D"))
+                draw_panel(
+                    pdf,
+                    frame,
+                    metadata,
+                    x,
+                    row_y,
+                    panel_width,
+                    row_height,
+                )
+
+            current_top = row_y - gutter_y
+
+        # Page footer.
+        pdf.setFillColor(colors.HexColor("#8D8D8D"))
         pdf.setFont("Helvetica", 7)
+        copyright_text = f"© {datetime.now().year} Dead Tree Films Ltd"
+        pdf.drawString(
+            margin_x,
+            6 * mm,
+            copyright_text
+        )
         pdf.drawRightString(
             page_width - margin_x,
             6 * mm,
             f"Page {page_index + 1} of {total_pages}",
         )
+
         pdf.showPage()
 
     pdf.save()
+
     print(f"PDF created: {output_path.resolve()}")
 
 
