@@ -545,50 +545,158 @@ def generate_pdf(
     print(f"PDF created: {output_path.resolve()}")
 
 
+def title_from_project_name(project_name: str) -> str:
+    """Convert underscore-separated project names into readable titles."""
+
+    return " ".join(
+        word.capitalize()
+        for word in project_name.split("_")
+        if word
+    )
+
+def discover_projects(root_dir: Path):
+    print(f"\nSearching directory: {root_dir.resolve()}")
+    print("\nFiles and folders Python can see:")
+
+    for item in root_dir.iterdir():
+        print(f"  {repr(item.name)}")
+
+    projects = []
+    image_suffix = "_storyboard_imgs"
+
+    for images_dir in root_dir.iterdir():
+        if not images_dir.is_dir():
+            continue
+
+        if not images_dir.name.endswith(image_suffix):
+            continue
+
+        project_name = images_dir.name[:-len(image_suffix)]
+
+        csv_path = root_dir / f"{project_name}_storyboard_data.csv"
+
+        print(f"\nPotential project: {project_name}")
+        print(f"  Image folder exists: {images_dir.is_dir()}")
+        print(f"  CSV path: {csv_path}")
+        print(f"  CSV exists: {csv_path.is_file()}")
+
+        if not csv_path.is_file():
+            continue
+
+        projects.append((project_name, images_dir, csv_path))
+
+    return sorted(projects, key=lambda project: project[0].lower())
+
 def main() -> int:
+
     parser = argparse.ArgumentParser(
-        description="Create a six-frame-per-page A4 storyboard PDF."
+        description="Generate storyboard PDFs for multiple film projects."
     )
+
     parser.add_argument(
-        "--images",
+        "--root",
         type=Path,
-        default=Path("images"),
-        help="Folder containing storyboard images (default: ./images)",
+        default=Path(__file__).resolve().parent,
+        help="Folder containing storyboard project folders and CSV files."
     )
+
     parser.add_argument(
-        "--csv",
+        "--output-dir",
         type=Path,
-        default=Path("storyboard_data.csv"),
-        help="CSV containing frame descriptions and dialogue",
+        default=None,
+        help="Folder where generated PDFs will be saved."
     )
-    parser.add_argument(
-        "--output",
-        type=Path,
-        default=Path("output/storyboard.pdf"),
-        help="Destination PDF path",
-    )
-    parser.add_argument(
-        "--title",
-        default="Storyboard",
-        help="Text displayed in the page header",
-    )
+
     args = parser.parse_args()
 
-    try:
-        frames = find_latest_images(args.images)
-        csv_data = load_csv_data(args.csv)
-        generate_pdf(frames, csv_data, args.output, args.title)
+    root_dir = args.root.resolve()
 
-        missing = [frame for frame in frames if frame.sort_key not in csv_data]
-        if missing:
-            print(
-                f"Note: {len(missing)} frame(s) have no matching CSV row: "
-                + ", ".join(f"{f.number}{f.suffix}" for f in missing)
-            )
-        return 0
-    except Exception as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+    output_dir = (
+        args.output_dir.resolve()
+        if args.output_dir
+        else root_dir / "output"
+    )
+
+    if not root_dir.is_dir():
+        print(f"ERROR: Project folder not found: {root_dir}")
         return 1
+
+    # Find all available projects.
+    projects = discover_projects(root_dir)
+
+    if not projects:
+        print("No matching storyboard projects found.")
+        return 1
+
+    print(f"Found {len(projects)} storyboard projects.")
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    successful = 0
+    failed = 0
+
+    # Process each project independently.
+    for project_name, images_dir, csv_path in projects:
+
+        print(f"\nProcessing project: {project_name}")
+
+        # Create a readable film title.
+        display_title = title_from_project_name(project_name)
+
+        # Create the output PDF filename.
+        output_path = (
+            output_dir / f"{project_name}_storyboard.pdf"
+        )
+
+        try:
+
+            # Find and sort the latest image versions.
+            frames = find_latest_images(images_dir)
+
+            if not frames:
+                print("No valid images found. Skipping project.")
+                failed += 1
+                continue
+
+            # Load the matching CSV.
+            csv_data = load_csv_data(csv_path)
+
+            # Generate the PDF.
+            generate_pdf(
+                frames,
+                csv_data,
+                output_path,
+                display_title
+            )
+
+            # Report any missing CSV information.
+            missing = [
+                frame for frame in frames
+                if frame.sort_key not in csv_data
+            ]
+
+            if missing:
+                print(
+                    f"WARNING: {len(missing)} images "
+                    "have no matching CSV entry."
+                )
+
+            successful += 1
+
+        except Exception as exc:
+
+            print(f"ERROR processing {display_title}: {exc}")
+            failed += 1
+
+    print("\n--------------------------------")
+    print("STORYBOARD GENERATION COMPLETE")
+    print("--------------------------------")
+
+    print(f"Successful projects: {successful}")
+    print(f"Failed projects: {failed}")
+    print(f"Output folder: {output_dir}")
+
+    return 0 if successful > 0 and failed == 0 else 1
 
 
 if __name__ == "__main__":
